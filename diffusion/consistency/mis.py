@@ -4,7 +4,6 @@ import torch.nn.functional as F
 import numpy as np
 import scipy
 from torch_sparse import SparseTensor
-from diffusion.utils.diffusion_schedulers import InferenceSchedule
 from diffusion.consistency.meta import MetaConsistency
 from diffusion.utils.mis_utils import mis_decode_np
 
@@ -37,27 +36,32 @@ class MISConsistency(MetaConsistency):
 
         device = node_labels.device
         t = torch.randint(1, model.diffusion.T + 1, [point_indicator.shape[0]]).to(device)
-        t2 = (model.args.alpha * t).int().to(device)
-
         t = t.repeat_interleave(point_indicator.reshape(-1), dim=0)
-        t2 = t2.repeat_interleave(point_indicator.reshape(-1), dim=0)
 
-        # x_t = model.diffusion.sample(x0.unsqueeze(1).unsqueeze(1), t.cpu().numpy())
-        # x_t2 = model.diffusion.sample(x0.unsqueeze(1).unsqueeze(1), t2.cpu().numpy())
-
-        x_t, x_t2 = model.diffusion.consistency_sample(x0.unsqueeze(1).unsqueeze(1), t.cpu().numpy(), t2.cpu().numpy())
+        if model.args.consistency:
+            t2 = (model.args.alpha * t).int().to(device)
+            x_t, x_t2 = model.diffusion.consistency_sample(
+                x0.unsqueeze(1).unsqueeze(1),
+                t.cpu().numpy(),
+                t2.cpu().numpy(),
+            )
+        else:
+            x_t, _ = model.diffusion.sample(x0.unsqueeze(1).unsqueeze(1), t)
+            t2 = None
+            x_t2 = None
 
         t = t.reshape(-1).float()
-        t2 = t2.reshape(-1).float()
         x_t = x_t.reshape(-1).to(device)  # N
-        x_t2 = x_t2.reshape(-1).to(device)
         edge_index = edge_index.to(device).reshape(2, -1)  # 2, E
 
         model_output, denoise = self.denoise(model, x_t, t, edge_index, x0)
-        model_output2, denoise2 = self.denoise(model, x_t2, t2, edge_index, x0)
-
         loss_func = nn.CrossEntropyLoss()
-        loss = loss_func(denoise, node_labels) + loss_func(denoise2, node_labels)
+        loss = loss_func(denoise, node_labels)
+        if model.args.consistency:
+            t2 = t2.reshape(-1).float()
+            x_t2 = x_t2.reshape(-1).to(device)
+            _, denoise2 = self.denoise(model, x_t2, t2, edge_index, x0)
+            loss = loss + loss_func(denoise2, node_labels)
 
         return loss
 
@@ -83,9 +87,9 @@ class MISConsistency(MetaConsistency):
         node_labels = graph_data.x
         edge_index = graph_data.edge_index
 
-        torch.cuda.reset_peak_memory_stats(device)
+        if torch.cuda.is_available() and device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
 
-        stacked_predict_labels = []
         edge_index = edge_index.to(node_labels.device).reshape(2, -1)
         edge_index_np = edge_index.cpu().numpy()
         adj_mat = scipy.sparse.coo_matrix(
@@ -95,162 +99,148 @@ class MISConsistency(MetaConsistency):
         if model.args.parallel_sampling > 1:
             edge_index = model.duplicate_edge_index(model.args.parallel_sampling, edge_index, node_labels.shape[0], device)
 
-        for _ in range(model.args.sequential_sampling):
+        candidate_alpha = float(model.args.m1)
+        a = min(max(float(model.args.rewrite_ratio), 0.0), 1.0)
+        n = model.args.rewrite_steps
+        rewrite_iterations = getattr(model.args, "rewrite_iterations", 1)
+        if n > 1:
+            re_schedule = [a + i * (1.0 - a) / (n - 1) for i in range(n)]
+        else:
+            re_schedule = [a]
 
-            # xt = torch.full_like(node_labels.float(), 0.5)
-            # xt = torch.randn_like(node_labels.float())
-            xt = torch.zeros_like(node_labels.float())
-            if model.args.parallel_sampling > 1:
-                xt = xt.repeat(model.args.parallel_sampling, 1, 1)
-                # xt = torch.randn_like(xt)
-                # xt = torch.zeros_like(xt)
-
-            # xt = (xt > 0).long().reshape(-1)
-            xt = xt.long().reshape(-1)
-
-            steps = model.args.inference_diffusion_steps
-            time_schedule = InferenceSchedule(
-                inference_schedule=model.args.inference_schedule,
-                T=model.diffusion.T,
-                inference_T=steps,
+        def solve_from_xt(xt):
+            x0_prob = self.denoise_step(model, xt, device, edge_index)
+            predict_labels = x0_prob.float().cpu().detach().numpy().reshape(-1) + 1e-6
+            split_predict_labels = np.split(
+                predict_labels,
+                model.args.parallel_sampling,
             )
-            counts = torch.tensor(np.zeros(20))
-            for i in range(steps):
-                t1, t2 = time_schedule(i)
+            solved_solutions = [
+                mis_decode_np(predict_labels, adj_mat, model.args.ep)
+                for predict_labels in split_predict_labels
+            ]
+            solved_costs = [solved_solution.sum() for solved_solution in solved_solutions]
+            best_id = np.argmax(solved_costs)
+            return x0_prob, solved_solutions, solved_costs[best_id], best_id
 
-                xt_scale = xt * 2 - 1
-                xt_scale = xt_scale * (1.0 + 0.05 * torch.rand_like(xt.float(), device=device))
-                x0_pred = model(
-                    xt_scale.reshape(-1),
-                    edge_index.long().to(device) if edge_index is not None else None,
+        def solution_to_rewrite_source(solution, candidate_mask):
+            source = torch.from_numpy(solution).float().to(device)
+            if model.args.parallel_sampling > 1:
+                source = source.repeat(model.args.parallel_sampling)
+
+            source = source.reshape(-1)
+            if candidate_mask is not None:
+                source = source * candidate_mask.reshape(-1)
+
+            return source.clamp(0, 1)
+
+        def build_solution(seed_solution=None, seed_candidate_mask=None):
+            if seed_solution is None:
+                xt = torch.zeros_like(node_labels.float())
+                if model.args.parallel_sampling > 1:
+                    xt = xt.repeat(model.args.parallel_sampling)
+
+                xt = xt.reshape(-1)
+                x0_prob, solved_solutions, _, best_id = solve_from_xt(xt)
+                step_solution = solved_solutions[best_id]
+                candidate_mask = (
+                    (x0_prob >= candidate_alpha).float()
+                    if candidate_alpha > 0
+                    else None
+                )
+                best_solution = step_solution
+                best_solved_cost = float("-inf")
+                best_candidate_mask = candidate_mask
+                g_xt = None
+            else:
+                step_solution = seed_solution
+                candidate_mask = seed_candidate_mask
+                best_solution = seed_solution
+                best_solved_cost = float("-inf")
+                best_candidate_mask = seed_candidate_mask
+                g_xt = None
+
+            for re in range(n):
+                rewrite_source = solution_to_rewrite_source(step_solution, candidate_mask)
+                if re == 0:
+                    g_xt = torch.bernoulli((rewrite_source * re_schedule[0]).clamp(0, 1))
+                else:
+                    prev_ratio = re_schedule[re - 1]
+                    cur_ratio = re_schedule[re]
+                    add_ratio = (cur_ratio - prev_ratio) / max(1.0 - prev_ratio, 1e-12)
+                    g_xt = torch.maximum(
+                        g_xt,
+                        torch.bernoulli(
+                            ((1 - g_xt) * rewrite_source * add_ratio).clamp(0, 1)
+                        ),
+                    )
+
+                x0_prob, solved_solutions, step_cost, best_id = solve_from_xt(g_xt)
+                step_solution = solved_solutions[best_id]
+                candidate_mask = (
+                    (x0_prob >= candidate_alpha).float()
+                    if candidate_alpha > 0
+                    else None
                 )
 
-                x0_pred = x0_pred.reshape((1, xt.shape[0], -1, 2)).softmax(dim=-1)
+                if step_cost > best_solved_cost:
+                    best_solved_cost = step_cost
+                    best_solution = step_solution
+                    best_candidate_mask = candidate_mask
 
-                # if not t2 == 0:
-                alpha = model.args.m2
-                mask = (x0_pred[..., 1] >= alpha).float()
-                counts[i] = mask.sum()
-                # x0 = torch.bernoulli(mask * x0_pred[..., 1].clamp(0, 1))
-                # # num_ones = int((x0 == 1.).sum())
-                # x0_onehot = F.one_hot(
-                #     x0.long(), num_classes=2
-                # ).float()  # [B, N, N, 2]
-                # Q_bar = (
-                #     torch.from_numpy(model.diffusion.Q_bar[t2])
-                #     .float()
-                #     .to(x0_onehot.device)
-                # )
-                # xt_prob = torch.matmul(x0_onehot, Q_bar)  # [B, N, N, 2]
-                # xt = torch.bernoulli(xt_prob[..., 1].clamp(0, 1))
-                xt=mask
+            return best_solution, best_solved_cost, best_candidate_mask
 
-            predict_labels = x0_pred[..., 1].float().cpu().detach().numpy().reshape(-1) + 1e-6  # 770,
-            stacked_predict_labels.append(predict_labels)
+        stacked_solutions = []
+        stacked_costs = []
+        stacked_candidate_masks = []
 
-        predict_labels = np.concatenate(stacked_predict_labels, axis=0)  # 770,
-        # import time
-        t3 = time.time() - t_start
-        t33 = time.time()
+        for _ in range(model.args.sequential_sampling):
+            solved_solution, solved_cost, solved_candidate_mask = build_solution()
+            stacked_solutions.append(solved_solution[None, :])
+            stacked_costs.append(solved_cost)
+            stacked_candidate_masks.append(solved_candidate_mask)
 
-        all_sampling = model.args.sequential_sampling * model.args.parallel_sampling
-        split_predict_labels = np.split(predict_labels, all_sampling)
-        # print(len(split_predict_labels), split_predict_labels[0].shape)
-        solved_solutions = [mis_decode_np(predict_labels, adj_mat, model.args.ep) for predict_labels in split_predict_labels]
-        solved_costs = [solved_solution.sum() for solved_solution in solved_solutions]
-        best_solved_cost = np.max(solved_costs)
-        best_solved_id = np.argmax(solved_costs)
+        solved_solutions = np.concatenate(stacked_solutions, axis=0)
+        solved_costs = np.array(stacked_costs)
+        best_solved_cost, best_solved_id = np.max(solved_costs), np.argmax(solved_costs)
 
         gt_cost = node_labels.cpu().numpy().sum()
-        gap = (best_solved_cost - gt_cost) / gt_cost * 100
+        gap = (gt_cost - best_solved_cost) / gt_cost * 100
 
-        guided_gap, g_best_solved_cost = -1., -1.
-        # print(time.time() - b)
-        # input()
-        t4 = time.time() - t33
+        g_best_solution = solved_solutions[best_solved_id]
+        candidate_mask = stacked_candidate_masks[best_solved_id]
+        rewrite_solved_cost = best_solved_cost
+        rewrite_gap = gap
 
-        # Local Rewrite
-        if model.args.rewrite:
-            alpha = model.args.m2
-            mask = (x0_pred[..., 1] >= alpha).float().squeeze(-1)
-            g_best_solution = solved_solutions[best_solved_id]
-            g_best_solved_cost = best_solved_cost
+        for _ in range(rewrite_iterations):
+            step_solution, rewrite_solved_cost_tmp, step_candidate_mask = build_solution(
+                g_best_solution, candidate_mask
+            )
+            if rewrite_solved_cost_tmp > rewrite_solved_cost:
+                rewrite_solved_cost = rewrite_solved_cost_tmp
+                g_best_solution = step_solution
+                candidate_mask = step_candidate_mask
 
-            a, n = model.args.rewrite_ratio, model.args.rewrite_steps
-            # re_schedule = [(i+1) /(n+1) for i in range(n)]
-            re_schedule = [a + i * (model.args.m1 - a) / n for i in range(n)]
+            rewrite_gap = (gt_cost - rewrite_solved_cost) / gt_cost * 100
 
-            for re in range(model.args.rewrite_steps):
-                g_stacked_predict_labels = []
-                g_x0 = torch.from_numpy(g_best_solution).unsqueeze(0).to(device)    # 1, b*n
-                if model.args.parallel_sampling > 1:
-                    g_x0 = g_x0.repeat(1, model.args.parallel_sampling)
-
-                g_xt = torch.bernoulli(mask * re_schedule[re] *g_x0.clamp(0, 1)).to(g_x0.device)  # [B, N]
-
-                g_xt = g_xt.reshape(-1)
-
-                counts[steps+re-1] = g_xt.sum()
-                t = torch.tensor([model.args.diffusion_steps * model.args.rewrite_ratio]).int()
-
-                g_x0 = self.denoise_step(model, g_xt, t, device, edge_index)    # 1, b*n, 1
-
-                mask = (g_x0 >= alpha).float().squeeze(-1)
-                g_predict_labels = g_x0.float().cpu().detach().numpy().reshape(-1) + 1e-6
-                g_stacked_predict_labels.append(g_predict_labels)
-                g_predict_labels = np.concatenate(g_stacked_predict_labels, axis=0)
-
-                g_split_predict_labels = np.split(g_predict_labels, model.args.parallel_sampling * 2
-                        if model.args.guided
-                        else model.args.parallel_sampling)
-                g_solved_solutions = [mis_decode_np(g_predict_labels, adj_mat, model.args.ep) for g_predict_labels in
-                                      g_split_predict_labels]
-                g_solved_costs = [g_solved_solution.sum() for g_solved_solution in g_solved_solutions]
-
-                g_best_solved_cost_tmp, g_best_id = np.max(g_solved_costs), np.argmax(g_best_solved_cost)
-
-                if g_best_solved_cost_tmp > g_best_solved_cost:
-                    g_best_solved_cost = g_best_solved_cost_tmp
-                    g_best_solution = g_solved_solutions[g_best_id]
-                    # mask = _mask
-
-                guided_gap = (g_best_solved_cost - gt_cost) / gt_cost * 100
-
-        # gpu_mem = torch.cuda.memory_allocated(device) / 1024 ** 2  # MB
-        gpu_max_mem = torch.cuda.max_memory_allocated(device) / 1024 ** 2  # MB
-
-        if model.args.rewrite:
-            metrics = {
-                f"{split}/rewrite_ratio": float(model.args.rewrite_ratio),
-                f"{split}/gap": gap,
-                f"{split}/guided_gap": guided_gap,
-                f"{split}/gt_cost": gt_cost,
-                f"{split}/guided_solved_cost": g_best_solved_cost,
-                f"{split}/time": time.time() - t_start,
-                f"{split}/gpu_max_memory_MB": gpu_max_mem,
-                f"{split}/Count0": counts[0].cpu(),
-                f"{split}/Count1": counts[1].cpu(),
-                f"{split}/Count2": counts[2].cpu(),
-                f"{split}/Count3": counts[3].cpu(),
-                f"{split}/Count4": counts[4].cpu(),
-                f"{split}/Count5": counts[5].cpu(),
-                f"{split}/Count6": counts[6].cpu(),
-            }
+        if torch.cuda.is_available() and device.type == "cuda":
+            gpu_mem = torch.cuda.memory_allocated(device) / 1024 ** 2
+            gpu_max_mem = torch.cuda.max_memory_allocated(device) / 1024 ** 2
         else:
-            metrics = {
-                f"{split}/gap": gap,
-                f"{split}/gt_cost": gt_cost,
-                # f"{split}/better": better,
-                # f"{split}/match": match,
-                # f"{split}/worse": worse,
-                f"{split}/time": time.time() - t_start,
-                f"{split}/gpu_max_memory_MB": gpu_max_mem,
-                f"{split}/Count0": counts[0].cpu(),
-                f"{split}/Count1": counts[1].cpu(),
-                f"{split}/Count2": counts[2].cpu(),
-                f"{split}/Count3": counts[3].cpu(),
-                f"{split}/Count4": counts[4].cpu(),
-            }
+            gpu_mem = 0.0
+            gpu_max_mem = 0.0
+
+        metrics = {
+            f"{split}/rewrite_ratio": float(model.args.rewrite_ratio),
+            f"{split}/rewrite_iterations": float(rewrite_iterations),
+            f"{split}/gap": gap,
+            f"{split}/rewrite_gap": rewrite_gap,
+            f"{split}/gt_cost": gt_cost,
+            f"{split}/rewrite_solved_cost": rewrite_solved_cost,
+            f"{split}/time": time.time() - t_start,
+            f"{split}/gpu_memory_MB": gpu_mem,
+            f"{split}/gpu_max_memory_MB": gpu_max_mem,
+        }
 
         for k, v in metrics.items():
             model.log(k, v, on_epoch=True, sync_dist=True)
@@ -258,7 +248,7 @@ class MISConsistency(MetaConsistency):
 
         return metrics
 
-    def denoise_step(self, model, xt, t, device, edge_index=None):
+    def denoise_step(self, model, xt, device, edge_index=None):
         with torch.no_grad():
             xt_scale = xt * 2 - 1
             xt_scale = xt_scale * (

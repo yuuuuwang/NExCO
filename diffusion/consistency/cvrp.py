@@ -3,7 +3,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from diffusion.consistency.meta import MetaConsistency
-from diffusion.utils.diffusion_schedulers import InferenceSchedule
 from diffusion.utils.cvrp_utils import TSPEvaluator, merge_tours
 
 import time
@@ -36,30 +35,41 @@ class CVRPConsistency(MetaConsistency):
         t = torch.randint(
                 1, model.diffusion.T + 1, [idx.shape[0]], device=points.device
             )
-        t2 = (model.args.alpha * t).int()
-
         x0 = F.one_hot(
             adj_matrix.long(), num_classes=2
         ).float()  # B, N, N, 2 if not sparse else B, N*N, 2
         if model.sparse:
             x0 = x0.unsqueeze(1)  # B, 1, N*K, 2
 
-        x_t, x_t2 = model.diffusion.consistency_sample(x0, t.cpu().numpy(), t2.cpu().numpy())
+        if model.args.consistency:
+            t2 = (model.args.alpha * t).int()
+            x_t, x_t2 = model.diffusion.consistency_sample(
+                x0, t.cpu().numpy(), t2.cpu().numpy()
+            )
+        else:
+            x_t, _ = model.diffusion.sample(x0, t)
+            t2 = None
+            x_t2 = None
 
         if model.sparse:
             t = t.reshape(-1, 1).repeat(1, adj_matrix.shape[1]).reshape(-1)
-            t2 = t2.reshape(-1, 1).repeat(1, adj_matrix.shape[1]).reshape(-1)
             x_t = x_t.reshape(-1)
-            x_t2 = x_t2.reshape(-1)
+            if model.args.consistency:
+                t2 = t2.reshape(-1, 1).repeat(1, adj_matrix.shape[1]).reshape(-1)
+                x_t2 = x_t2.reshape(-1)
             adj_matrix = adj_matrix.reshape(-1)
             points = points.reshape(-1, 2)
             edge_index = edge_index.float().to(adj_matrix.device).reshape(2, -1)
 
-        model_output, denoise = self.denoise(model, points, x_t, t, dis_matrix, edge_index, x0)
-        model_output2, denoise2 = self.denoise(model, points, x_t2, t2, dis_matrix, edge_index, x0)
+        _, denoise = self.denoise(model, points, x_t, t, dis_matrix, edge_index, x0)
         adj_matrix = adj_matrix.long()
         loss_func = nn.CrossEntropyLoss()
-        loss = loss_func(denoise, adj_matrix) + loss_func(denoise2, adj_matrix)
+        loss = loss_func(denoise, adj_matrix)
+        if model.args.consistency:
+            _, denoise2 = self.denoise(
+                model, points, x_t2, t2, dis_matrix, edge_index, x0
+            )
+            loss = loss + loss_func(denoise2, adj_matrix)
 
         return loss
 
@@ -90,13 +100,16 @@ class CVRPConsistency(MetaConsistency):
         device = batch[0].device
         original_edge_index = None
 
+        if torch.cuda.is_available() and device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
         if not model.sparse:
             idx, points, dis_matrix, adj_matrix, tourdata = batch
             tour_lens = tourdata.tour_len.view(-1).tolist()  # [B]
             gt_tour = torch.split(tourdata.tour, tour_lens)
             np_points = points.cpu().numpy()
             np_gt_tour = gt_tour[0].cpu().numpy()
-            np_dis_matrix = dis_matrix.cpu()[0]
+            np_dis_matrix = dis_matrix.cpu().numpy()[0]
         else:
             idx, graph_data, demands, adj_matrix, capacity, point_indicator, edge_indicator, gt_tour = batch
             route_edge_flags = graph_data.edge_attr
@@ -121,225 +134,170 @@ class CVRPConsistency(MetaConsistency):
                 edge_index = model.duplicate_edge_index(
                     model.args.parallel_sampling, edge_index, np_points.shape[0], device
                 )
-        # t_read = time.time()
-        # Initialize with original diffusion
-        stacked_tours = []
 
-        for _ in range(model.args.sequential_sampling):
+        tsp_solver = TSPEvaluator(np_dis_matrix)
+        gt_cost = tsp_solver.evaluate(np_gt_tour)
+        candidate_alpha = float(model.args.m1)
+        a = min(max(float(model.args.rewrite_ratio), 0.0), 1.0)
+        n = model.args.rewrite_steps
+        rewrite_iterations = getattr(model.args, "rewrite_iterations", 1)
+        if n > 1:
+            re_schedule = [a + i * (1.0 - a) / (n - 1) for i in range(n)]
+        else:
+            re_schedule = [a]
 
-            # if self.args.diffusion_schedule != 'abs':
-            #     xt = torch.randn_like(adj_matrix.float())
-            # else:
-            xt = torch.zeros_like(adj_matrix.float())
-            if model.args.parallel_sampling > 1:
-                if not model.sparse:
-                    xt = xt.repeat(model.args.parallel_sampling, 1, 1)
-                else:
-                    xt = xt.repeat(model.args.parallel_sampling, 1)  # [B, E]
-
-            if model.sparse:
-                xt = xt.reshape(-1)  # [E]
-            # t_xt = time.time()
-            # Diffusion iterations
-            steps = model.args.inference_diffusion_steps
-            time_schedule = InferenceSchedule(
-                inference_schedule=model.args.inference_schedule,
-                T=model.diffusion.T,
-                inference_T=steps,
-            )
-            # t_schedule = time.time()
-            counts = torch.tensor(np.zeros(20))
-
-            for i in range(steps):
-                # t_for = time.time()
-                t1, t2 = time_schedule(i)
-                t1 = torch.tensor([t1], device=device).float()
-
-                # [B, N, N], heatmap score
-                xt_scale = xt * 2 - 1
-                xt_scale = xt_scale * (1.0 + 0.05 * torch.rand_like(xt.float(), device=device))
-                # t_init = time.time()
-                x0_pred = model.forward(
-                    points.float().to(device),      # b*s*n, 2 (4000, 2)
-                    xt_scale,   # b*s*n*n (200000)
-                    dis_matrix,   # Edge distance matrix for cvrp
-                    edge_index.long().to(device) if edge_index is not None else None,   # 2, 200000
-                )  # b, 2, n, n
-                # t_model = time.time()
-                if not model.sparse:
-                    x0_pred = x0_pred.permute(0, 2, 3, 1).contiguous().softmax(-1)
-                else:
-                    x0_pred = x0_pred.reshape((-1, 2)).softmax(
-                        dim=-1
-                    )  # n*k, 2; k is te sparse factor
-
-                alpha = model.args.m2
-                mask = (x0_pred[..., 1] >= alpha).float()
-                xt = mask
-            adj_mat = x0_pred[..., 1].cpu().detach().numpy() + 1e-6  # [B, N, N]
-
-            t_adj = time.time()
-            t3 = t_adj-t_start
-            solved_tours = merge_tours(  # [B, N+1], list
+        def solve_from_xt(xt):
+            x0_prob = self.denoise_step(model, points, xt, dis_matrix, device, edge_index)
+            adj_mat = x0_prob.float().cpu().detach().numpy() + 1e-6
+            solved_tours = merge_tours(
                 adj_mat,
                 np_points,
                 np_edge_index,
                 sparse_graph=model.sparse,
                 parallel_sampling=model.args.parallel_sampling,
-                use_ls = model.args.two_opt_iterations
+                use_ls=model.args.two_opt_iterations,
             )
-            t4 = time.time() - t_adj
-            # Refine using 2-opt
-            # solver_tours,  [B, N+1] ndarray, the visiting sequence of each city
-            # t_opt = time.time()
-            stacked_tours.append(solved_tours)
+            solved_tours = np.array(solved_tours)
+            solved_costs = [
+                tsp_solver.evaluate(solved_tours[i])
+                for i in range(solved_tours.shape[0])
+            ]
+            best_id = np.argmin(solved_costs)
+            return x0_prob, solved_tours, solved_costs[best_id], best_id
 
-        tsp_solver = TSPEvaluator(np_dis_matrix)  # np_points: [N, 2] ndarray
-        gt_cost = tsp_solver.evaluate(np_gt_tour)  # np_gt_tour: [N+1] ndarray
-        # t_eval = time.time()
-        solved_tours = np.concatenate(stacked_tours, axis=0)  # [B, N+1] ndarray
-        # solved_tours = np.array(stacked_tours)  # [B, N+1] ndarray
+        def tour_to_rewrite_source(tour, candidate_mask):
+            source = model.tour2adj(
+                tour,
+                np_points.shape[1],
+                model.sparse,
+                model.args.sparse_factor,
+                original_edge_index,
+            )
+            source = source.unsqueeze(0).to(device)
+            if model.args.parallel_sampling > 1:
+                if not model.sparse:
+                    source = source.repeat(model.args.parallel_sampling, 1, 1)
+                else:
+                    source = source.repeat(model.args.parallel_sampling, 1)
 
-        all_solved_costs = [
-            tsp_solver.evaluate(solved_tours[i]) for i in range(solved_tours.shape[0])
-        ]
-        best_solved_cost, best_id = np.min(all_solved_costs), np.argmin(
-            all_solved_costs
-        )
-        gap = (best_solved_cost - gt_cost) / gt_cost * 100
+            if model.sparse:
+                source = source.reshape(-1)
 
-        g_best_tour = solved_tours[best_id]  # [N+1] ndarray
+            if candidate_mask is not None:
+                source = source * candidate_mask
 
-        guided_gap, g_best_solved_cost = -1.0, -1.0
+            return source.clamp(0, 1)
 
-        # Local Rewrite
-        if model.args.rewrite:
-            alpha = model.args.m2
-            mask = (x0_pred[..., 1] >= alpha).float()
-            g_best_solved_cost = best_solved_cost
-
-            a, n = model.args.rewrite_ratio, model.args.rewrite_steps
-            re_schedule = [a + i * (model.args.m1 - a) / n for i in range(n)]
-
-            for re in range(model.args.rewrite_steps):
-                g_stacked_tours = []
-                # optimal adjacent matrix
-                g_x0 = model.tour2adj(
-                    g_best_tour,
-                    np_points.shape[1],
-                    model.sparse,
-                    model.args.sparse_factor,
-                    original_edge_index,
-                )
-
-                g_x0 = g_x0.unsqueeze(0).to(device)  # [1, N, N] or [1, N]
+        def build_solution(seed_tour=None, seed_candidate_mask=None):
+            if seed_tour is None:
+                xt = torch.zeros_like(adj_matrix.float())
                 if model.args.parallel_sampling > 1:
                     if not model.sparse:
-                        g_x0 = g_x0.repeat(
-                            model.args.parallel_sampling, 1, 1
-                        )  # [1, N ,N] -> [B, N, N]
+                        xt = xt.repeat(model.args.parallel_sampling, 1, 1)
                     else:
-                        g_x0 = g_x0.repeat(model.args.parallel_sampling, 1)
+                        xt = xt.repeat(model.args.parallel_sampling, 1)
 
                 if model.sparse:
-                    g_x0 = g_x0.reshape(-1)
+                    xt = xt.reshape(-1)
 
-                # add noise for the steps_T samples, namely rewrite
-                g_xt = torch.bernoulli(mask * re_schedule[re] * g_x0.clamp(0, 1))  # [B, N, N]
-                g_x0 = self.denoise_step(model, points, g_xt, dis_matrix,device, edge_index)
-                mask = (g_x0 >= alpha).float()
-                # g_x0 = self.denoise_step(model, points, mask * g_xt_prob[..., 1], t, device, edge_index)
+                x0_prob, solved_tours, _, best_id = solve_from_xt(xt)
+                step_tour = solved_tours[best_id]
+                candidate_mask = (
+                    (x0_prob >= candidate_alpha).float()
+                    if candidate_alpha > 0
+                    else None
+                )
+                best_tour = step_tour
+                best_solved_cost = float("inf")
+                best_candidate_mask = candidate_mask
+                g_xt = None
+            else:
+                step_tour = seed_tour
+                candidate_mask = seed_candidate_mask
+                best_tour = seed_tour
+                best_solved_cost = float("inf")
+                best_candidate_mask = seed_candidate_mask
+                g_xt = None
 
-                g_adj_mat = g_x0.float().cpu().detach().numpy() + 1e-6
+            for re in range(n):
+                rewrite_source = tour_to_rewrite_source(step_tour, candidate_mask)
+                if re == 0:
+                    g_xt = torch.bernoulli((rewrite_source * re_schedule[0]).clamp(0, 1))
+                else:
+                    prev_ratio = re_schedule[re - 1]
+                    cur_ratio = re_schedule[re]
+                    add_ratio = (cur_ratio - prev_ratio) / max(1.0 - prev_ratio, 1e-12)
+                    g_xt = torch.maximum(
+                        g_xt,
+                        torch.bernoulli(
+                            ((1 - g_xt) * rewrite_source * add_ratio).clamp(0, 1)
+                        ),
+                    )
 
-                g_solved_tours = merge_tours(  # [B, N+1], list
-                    g_adj_mat,
-                    np_points,
-                    np_edge_index,
-                    sparse_graph=model.sparse,
-                    parallel_sampling=model.args.parallel_sampling,
-                    use_ls=model.args.two_opt_iterations
+                x0_prob, solved_tours, step_cost, best_id = solve_from_xt(g_xt)
+                step_tour = solved_tours[best_id]
+                candidate_mask = (
+                    (x0_prob >= candidate_alpha).float()
+                    if candidate_alpha > 0
+                    else None
                 )
 
-                for g_tour in g_solved_tours:
-                    g_stacked_tours.append(g_tour)
+                if step_cost < best_solved_cost:
+                    best_solved_cost = step_cost
+                    best_tour = step_tour
+                    best_candidate_mask = candidate_mask
 
-                g_solved_tours = np.array(g_stacked_tours)
+            return best_tour, best_solved_cost, best_candidate_mask
 
-                g_all_solved_costs = [
-                    tsp_solver.evaluate(g_solved_tours[i])
-                    for i in range(g_solved_tours.shape[0])
-                ]
-                g_best_solved_cost_tmp, g_best_id = np.min(
-                    g_all_solved_costs
-                ), np.argmin(g_all_solved_costs)
+        stacked_tours = []
+        stacked_costs = []
+        stacked_candidate_masks = []
 
-                if g_best_solved_cost_tmp < g_best_solved_cost:
-                    g_best_solved_cost = g_best_solved_cost_tmp
-                    g_best_tour = g_solved_tours[g_best_id]
+        solved_tour, solved_cost, solved_candidate_mask = build_solution()
+        stacked_tours.append(solved_tour[None, :])
+        stacked_costs.append(solved_cost)
+        stacked_candidate_masks.append(solved_candidate_mask)
 
-                guided_gap = (g_best_solved_cost - gt_cost) / gt_cost * 100
+        solved_tours = np.concatenate(stacked_tours, axis=0)
+        solved_costs = np.array(stacked_costs)
+        best_solved_cost, best_id = np.min(solved_costs), np.argmin(solved_costs)
+        gap = (best_solved_cost - gt_cost) / gt_cost * 100
 
-            # print("gap: {}% -> {}%".format(gap, guided_gap))
+        g_best_tour = solved_tours[best_id]
+        candidate_mask = stacked_candidate_masks[best_id]
 
-            # gap = guided_gap
-            # best_solved_cost = g_best_solved_cost
+        rewrite_solved_cost = best_solved_cost
+        rewrite_gap = gap
 
-        #     gap = guided_gap
-        #     best_solved_cost = g_best_solved_cost
-        better = 0.0
-        match = 0.0
-        worse = 0.0
-        if gap < -1e-12:
-            better = 1.0
-        elif gap < 1e-12:
-            match = 1.0
+        for _ in range(rewrite_iterations):
+            step_tour, rewrite_solved_cost_tmp, step_candidate_mask = build_solution(
+                g_best_tour, candidate_mask
+            )
+            if rewrite_solved_cost_tmp < rewrite_solved_cost:
+                rewrite_solved_cost = rewrite_solved_cost_tmp
+                g_best_tour = step_tour
+                candidate_mask = step_candidate_mask
+
+            rewrite_gap = (rewrite_solved_cost - gt_cost) / gt_cost * 100
+
+        if torch.cuda.is_available() and device.type == "cuda":
+            gpu_mem = torch.cuda.memory_allocated(device) / 1024 ** 2
+            gpu_max_mem = torch.cuda.max_memory_allocated(device) / 1024 ** 2
         else:
-            worse = 1.0
-            # self.gap_list.append(gap)
-        if model.args.rewrite:
-            metrics = {
-                f"{split}/rewrite_ratio": float(model.args.rewrite_ratio),
-                f"{split}/gap": gap,
-                f"{split}/guided_gap": guided_gap,
-                f"{split}/gt_cost": gt_cost,
-                f"{split}/guided_solved_cost": g_best_solved_cost,
-                f"{split}/time": time.time() - t_start,
-                # f"{split}/better": better,
-                # f"{split}/match": match,
-                # f"{split}/worse": worse,
-                f"{split}/Count0": counts[0].cpu(),
-                f"{split}/Count1": counts[1].cpu(),
-                f"{split}/Count2": counts[2].cpu(),
-                f"{split}/Count3": counts[3].cpu(),
-                f"{split}/Count4": counts[4].cpu(),
-            }
-        else:
-            metrics = {
-                f"{split}/gap": gap,
-                f"{split}/gt_cost": gt_cost,
-                f"{split}/time": time.time() - t_start,
-                # f"{split}/better": better,
-                # f"{split}/match": match,
-                # f"{split}/worse": worse,
-                # f"time 0 read": t_read-t_start,
-                # f"time 1 xt": t_xt-t_read,
-                # f"time 2 schedule": t_schedule-t_xt,
-                # f"time 3 init": t_init-t_for,
-                # f"time 4 model0": t_model-t_init,
-                # f"time 4_1  ":t_back,
-                # f"time 5 adj": t_adj-t_schedule,
-                # f"time 6 merge": t_merge-t_adj,
-                # f"time 7 opt": t_opt-t_merge,
-                # f"time 8 complete": time.time() - t_start,
-                f"{split}/Count0": counts[0].cpu(),
-                f"{split}/Count1": counts[1].cpu(),
-                f"{split}/Count2": counts[2].cpu(),
-                f"{split}/Count3": counts[3].cpu(),
-                f"{split}/Count4": counts[4].cpu(),
-                f"{split}/Count5": counts[5].cpu(),
-                f"{split}/Count6": counts[6].cpu(),
-            }
+            gpu_mem = 0.0
+            gpu_max_mem = 0.0
+
+        metrics = {
+            f"{split}/rewrite_ratio": float(model.args.rewrite_ratio),
+            f"{split}/rewrite_iterations": float(rewrite_iterations),
+            f"{split}/gap": gap,
+            f"{split}/rewrite_gap": rewrite_gap,
+            f"{split}/gt_cost": gt_cost,
+            f"{split}/rewrite_solved_cost": rewrite_solved_cost,
+            f"{split}/time": time.time() - t_start,
+            f"{split}/gpu_memory_MB": gpu_mem,
+            f"{split}/gpu_max_memory_MB": gpu_max_mem,
+        }
 
         for k, v in metrics.items():
             model.log(k, v, on_epoch=True, sync_dist=True)

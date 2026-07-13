@@ -1,1 +1,14 @@
 .DS_Store
+__pycache__/
+*.pyc
+
+ckpts/
+wandb/
+results/
+trace_dir/
+*.log
+output_*.log
+error_*.log
+
+Paper_TPAMI/
+tmp/.DS_Store

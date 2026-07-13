@@ -62,6 +62,8 @@ def arg_parser():
     parser.add_argument("--aggregation", default="sum")
     parser.add_argument("--two_opt_iterations", type=int, default=0)
     parser.add_argument("--save_numpy_heatmap", action="store_true")
+    parser.add_argument("--save_tsp_rewrite_trace", action="store_true")
+    parser.add_argument("--tsp_rewrite_trace_dir")
 
     parser.add_argument("--project_name", default="co_diffusion")
     parser.add_argument("--wandb_entity")
@@ -77,6 +79,7 @@ def arg_parser():
     parser.add_argument("--norm", action="store_true", default=False)
     parser.add_argument("--rewrite", action="store_true", default=True, help=SUPPRESS)
     parser.add_argument("--rewrite_steps", type=int, default=1)
+    parser.add_argument("--rewrite_iterations", type=int, default=1)
     parser.add_argument("--guided", action="store_true")
 
     parser.add_argument("--consistency", action="store_true")
