@@ -55,6 +55,9 @@ cd diffusion/utils/local_search/c_classic
 make
 ```
 
+## Pretrained Checkpoints
+Please download the pretrained model checkpoints of NExCO from [Google Drive](https://drive.google.com/drive/folders/1rJseX3_htz0MFmM0R0E9NWVCz0ePflIs?usp=drive_link).
+
 ## Quick Start
 
 Run all commands from the repository root:
