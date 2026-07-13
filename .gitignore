@@ -10,5 +10,4 @@ trace_dir/
 output_*.log
 error_*.log
 
-Paper_TPAMI/
 tmp/.DS_Store
