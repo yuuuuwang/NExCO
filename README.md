@@ -1,24 +1,14 @@
-# NExCO
+# NExCO: Native solution expansion for diffusion-based combinatorial optimization
 
-NExCO is a PyTorch implementation for neural combinatorial optimization with mask-based transition-to-tour generation and rewrite. The code supports three routing and graph optimization benchmarks:
+Official implementation of ICLR 2026 paper ''[NExCO: Native solution expansion for diffusion-based combinatorial optimization](https://openreview.net/forum?id=084SvT55yk)''.  The code supports three routing and graph optimization benchmarks:
 
 - Traveling Salesman Problem (TSP)
 - Capacitated Vehicle Routing Problem (CVRP)
 - Maximum Independent Set (MIS)
 
-The repository includes training and evaluation entry points, pretrained checkpoints, and example test datasets for TSP and CVRP.
-
 <p align="center">
   <img src="assets/pipeline.png" width="95%" alt="NExCO pipeline">
 </p>
-
-## Highlights
-
-- One unified `train.py` entry point for training and evaluation.
-- Supported tasks: `tsp`, `cvrp`, and `mis`.
-- Consistency-style training and inference with local rewrite.
-- Pretrained checkpoints for TSP, CVRP, and MIS under `ckpts/`.
-- Ready-to-run scripts under `scripts/`.
 
 ## Repository Structure
 
