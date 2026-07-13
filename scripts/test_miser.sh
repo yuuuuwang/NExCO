@@ -1,16 +1,4 @@
 #!/bin/bash
-#SBATCH --job-name=eval_mis_er
-#SBATCH --output=output_eval_mis_er.log
-#SBATCH --error=error_eval_mis_er.log
-#SBATCH --nodes=1
-#SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=12
-#SBATCH --mem=400G
-#SBATCH --partition=gpujl
-#SBATCH --gres=gpu:1
-
-# source /home/wangyu/anaconda3/etc/profile.d/conda.sh
-# conda activate /home/wangyu/anaconda3/envs/t2tco
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 

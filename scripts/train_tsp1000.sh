@@ -1,26 +1,9 @@
 #!/bin/bash
-#SBATCH --job-name=ts1000
-#SBATCH --output=output_train_tsp1000_train_no_consistency.log
-#SBATCH --error=output_train_tsp1000_train_no_consistency.log
-#SBATCH --nodes=1                           # This needs to match Trainer(num_nodes=...)
-#SBATCH --ntasks-per-node=4               # This needs to match Trainer(devices=...)
-#SBATCH --cpus-per-task=12      # 每个任务使用 12 个 CPU 核⼼  max 72
-#SBATCH --mem=400G                # 每个节点使⽤128G内存       max 500
-#SBATCH --partition=gpujl     # 队列名称为gpujl
-#SBATCH --gres=gpu:4              # 请求 4 块 GPU（如果需要）   max 4
 
-## **确保 Slurm 能找到 conda**
-#source /home/wangyu/anaconda3/etc/profile.d/conda.sh
-#
-## **激活 conda 虚拟环境**
-#conda activate /home/wangyu/anaconda3/envs/t2tco
-
-# **检查 Python 环境是否正确**
 which python
 python --version
 #nvidia-smi
 
-# 你的任务命令
 echo "Starting job on `hostname`"
 
 
