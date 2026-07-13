@@ -11,4 +11,6 @@ output_*.log
 error_*.log
 
 Paper_TPAMI/
+Mask-T2T-main/
 tmp/.DS_Store
+Mask-T2T-main/
