@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 
 ckpts/
+Mask-T2T-main/
 wandb/
 results/
 trace_dir/
@@ -10,6 +11,6 @@ trace_dir/
 output_*.log
 error_*.log
 
-tmp/.DS_Store
-Mask-T2T-main/
 Paper_TPAMI/
+tmp/
+tmp/.DS_Store
