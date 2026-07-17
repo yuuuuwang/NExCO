@@ -30,16 +30,14 @@ NExCO-main/
 
 ## Installation
 
-NExCO uses the same software environment as [T2TCO](https://github.com/Thinklab-SJTU/T2TCO). The recommended setup is to create the conda environment from T2TCO's `environment.yml`, then use that environment to run this repository.
+Create the conda environment from the provided `environment.yml`:
 
 ```bash
-git clone https://github.com/Thinklab-SJTU/T2TCO.git
-cd T2TCO
 conda env create -f environment.yml
-conda activate t2tco
+conda activate nexco
 ```
 
-T2TCO also notes that TSP experiments require compiling the Cython heatmap-merging extension. Build the equivalent extension in this repository:
+TSP experiments require compiling the Cython heatmap-merging extension:
 
 ```bash
 cd /path/to/NExCO-main
@@ -169,3 +167,7 @@ If this repository is useful for your research, please cite the corresponding pa
   year={2026}
 }
 ```
+
+## Acknowledgements
+
+The environment setup follows [T2TCO](https://github.com/Thinklab-SJTU/T2TCO).
