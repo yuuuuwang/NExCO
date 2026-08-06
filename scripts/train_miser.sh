@@ -4,9 +4,6 @@ which python
 python --version
 #nvidia-smi
 
-echo "Starting job on `hostname`"
-
-
 srun python train.py \
   --task "mis" \
   --project_name "consistency_co" \
@@ -30,4 +27,3 @@ srun python train.py \
   --alpha 0.5 \
   --consistency \
   --offline \
-  --ckpt_path "results/mis_consistency_er_128/cq8adyvx/checkpoints/last.ckpt"

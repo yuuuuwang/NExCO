@@ -16,9 +16,9 @@ srun python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results/" \
-  --training_split "../Edge-T2T-main/data/tsp_train/tsp50_uniform_1.28m.txt" \
-  --validation_split "../Edge-T2T-main/data/tsp_test/tsp50_lkh_500_5.68759.txt" \
-  --test_split "../Edge-T2T-main/data/tsp_test/tsp50_lkh_500_5.68759.txt" \
+  --training_split "data/tsp_train/tsp50_uniform_1.28m.txt" \
+  --validation_split "data/tsp/tsp50_concorde.txt" \
+  --test_split "data/tsp_test/tsp50_lkh_500_5.68759.txt" \
   --batch_size 32 \
   --num_epochs 50 \
   --hidden_dim 256 \
@@ -31,5 +31,3 @@ srun python train.py \
   --boundary_func truncate \
   --consistency \
   --offline
-#  --ckpt_path "results/tsp_consistency_50_alpha_0.5_not_same_trial_pretrain/3pjo8hwd/checkpoints/last.ckpt" \
-#  --resume_weight_only

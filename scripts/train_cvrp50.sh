@@ -17,7 +17,7 @@ python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results/" \
-  --training_split "../Edge-T2T-main/data/cvrp/cvrp_50/cvrp50_uniform_train.txt" \
+  --training_split "data/cvrp/cvrp_50/cvrp50_uniform_train.txt" \
   --validation_split "data/test_dataset/cvrp/cvrp50_hgs-1s_10.366.txt" \
   --test_split "data/test_dataset/cvrp/cvrp50_hgs-1s_10.366.txt" \
   --batch_size 32 \

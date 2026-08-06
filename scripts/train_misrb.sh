@@ -30,6 +30,4 @@ python train.py \
   --alpha 0.3 \
   --consistency \
   --offline \
-  --ckpt_path "results/mis_consistency_rb/i9ntkuyk/checkpoints/epoch=33-step=191250.ckpt" \
-  --resume_weight_only
 

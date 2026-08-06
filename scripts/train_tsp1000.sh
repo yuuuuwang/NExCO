@@ -16,9 +16,9 @@ srun python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results" \
-  --training_split "../Edge-T2T-main/data/tsp_train/tsp1000_train_concorde.txt" \
-  --validation_split "../Edge-T2T-main/data/tsp/tsp1000_concorde.txt" \
-  --test_split "../Edge-T2T-main/data/tsp_test/tsp1000_concorde_23.11812.txt" \
+  --training_split "data/tsp_train/tsp1000_train_concorde.txt" \
+  --validation_split "data/tsp/tsp1000_concorde.txt" \
+  --test_split "data/tsp_test/tsp1000_concorde_23.11812.txt" \
   --use_activation_checkpoint \
   --sparse_factor 100 \
   --batch_size 4 \
@@ -31,5 +31,3 @@ srun python train.py \
   --rewrite_steps 0 \
   --alpha 0.5 \
   --offline  \
-  --ckpt_path "results/tsp_consistency_500_alpha_0.5_bz6_pretrain/cl5rxy23/checkpoints/last.ckpt" \
-  --resume_weight_only

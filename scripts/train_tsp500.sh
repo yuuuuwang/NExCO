@@ -16,9 +16,9 @@ srun python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results" \
-  --training_split "../Edge-T2T-main/data/tsp_train/tsp500_uniform_train_lkh5w.txt" \
-  --validation_split "../Edge-T2T-main/data/tsp_test/tsp500_lkh_50000_16.54811.txt" \
-  --test_split "../Edge-T2T-main/data/tsp_test/tsp500_lkh_50000_16.54811.txt" \
+  --training_split "data/tsp_train/tsp500_uniform_train_lkh5w.txt" \
+  --validation_split "data/tsp/tsp500_concorde.txt" \
+  --test_split "data/tsp_test/tsp500_lkh_50000_16.54811.txt" \
   --sparse_factor 50 \
   --batch_size 6 \
   --num_epochs 50 \
@@ -29,7 +29,3 @@ srun python train.py \
   --boundary_func truncate\
   --rewrite_steps 0 \
   --offline \
-  --ckpt_path "results/tsp_consistency_100_alpha_0.5_pretrain/lp8s9684/checkpoints/epoch=78-step=926986.ckpt" \
-  --resume_weight_only
-
-  #rck81mru gap3  b3ep2yi0 gap1

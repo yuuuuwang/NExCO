@@ -16,9 +16,9 @@ srun python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results/" \
-  --training_split "../Edge-T2T-main/data/tsp_train/tsp100_train_concorde.txt" \
-  --validation_split "../Edge-T2T-main/data/tsp_test/tsp100_concorde_7.75585.txt" \
-  --test_split "../Edge-T2T-main/data/tsp_test/tsp100_concorde_7.75585.txt" \
+  --training_split "data/tsp_train/tsp100_train_concorde.txt" \
+  --validation_split "data/tsp/tsp100_concorde.txt" \
+  --test_split "data/tsp_test/tsp100_concorde_7.75585.txt" \
   --batch_size 12 \
   --num_epochs 50 \
   --validation_examples 1280 \

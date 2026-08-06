@@ -17,7 +17,7 @@ python train.py \
   --weight_decay 0.0001 \
   --lr_scheduler "cosine-decay" \
   --storage_path "results/" \
-  --training_split "../Edge-T2T-main/data/cvrp/cvrp_100/cvrp100_uniform_train.txt" \
+  --training_split "data/cvrp/cvrp_100/cvrp100_uniform_train.txt" \
   --validation_split "data/test_dataset/cvrp/cvrp100_hgs-20s_15.563.txt" \
   --test_split "data/test_dataset/cvrp/cvrp100_hgs-20s_15.563.txt" \
   --batch_size 12 \
@@ -31,6 +31,4 @@ python train.py \
   --alpha 0.5 \
   --boundary_func truncate \
   --consistency \
-  --ckpt_path "results/cvrp_consistency_50_alpha_0.5_not_same_trial_pretrain/3njxo580/checkpoints/epoch=31-step=320000.ckpt" \
-  --resume_weight_only \
   --offline

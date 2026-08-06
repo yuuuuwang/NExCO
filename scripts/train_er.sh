@@ -4,11 +4,6 @@ which python
 python --version
 #nvidia-smi
 
-# 你的任务命令
-echo "Starting job on `hostname`"
-
-
-
 srun python train.py \
   --task "mis" \
   --project_name "consistency_co" \

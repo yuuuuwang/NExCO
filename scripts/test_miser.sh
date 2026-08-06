@@ -14,7 +14,7 @@ python train.py \
   --wandb_logger_name "mis_rb" \
   --do_test \
   --storage_path "./" \
-  --test_split "../Edge-T2T-main/data/mis/er/er_700_800_test/*gpickle" \
+  --test_split "data/mis/er/er_700_800_test/*gpickle" \
   --inference_schedule "cosine" \
   --inference_diffusion_steps 1 \
   --ckpt_path "ckpts/mis_er.ckpt" \
